@@ -6,10 +6,14 @@ import type {
   EmailStatus,
   FounderInfo,
   GtmAnalysis,
+  HookPerformanceRow,
   OutreachEmail,
+  OutreachLearning,
   PipelineStage,
   PipelineStats,
   PublicAppSettings,
+  ReplyOutcome,
+  SignalEvent,
   Startup,
   StartupJob,
   WebsiteSignals,
@@ -130,7 +134,50 @@ function initSchema(db: DatabaseSync): void {
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS outreach_learnings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      hook_category TEXT NOT NULL DEFAULT '',
+      pattern_summary TEXT NOT NULL,
+      example_snippet TEXT NOT NULL DEFAULT '',
+      source_email_id INTEGER REFERENCES outreach_emails(id) ON DELETE SET NULL,
+      startup_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_learnings_kind ON outreach_learnings(kind);
   `);
+
+  ensureColumns(db, "startups", [
+    ["signal_events_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ]);
+
+  ensureColumns(db, "outreach_emails", [
+    ["hook_category", "TEXT NOT NULL DEFAULT 'Custom'"],
+    ["learnings_applied_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["reply_outcome", "TEXT NOT NULL DEFAULT 'none'"],
+    ["reply_notes", "TEXT NOT NULL DEFAULT ''"],
+    ["rejection_reason", "TEXT NOT NULL DEFAULT ''"],
+  ]);
+}
+
+function ensureColumns(
+  db: DatabaseSync,
+  table: string,
+  columns: Array<[string, string]>
+): void {
+  const existing = new Set(
+    db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .map((col) => String(col.name))
+  );
+  for (const [name, ddl] of columns) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl};`);
+    }
+  }
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -167,6 +214,7 @@ function rowToStartup(row: Record<string, unknown>): Startup {
     pipelineStage: (row.pipeline_stage as PipelineStage) ?? "discovered",
     founders: safeJsonParse<FounderInfo[]>(row.founders_json, []),
     jobs: safeJsonParse<StartupJob[]>(row.jobs_json, []),
+    signalEvents: safeJsonParse<SignalEvent[]>(row.signal_events_json, []),
     websiteSignals: safeJsonParse<WebsiteSignals | null>(row.website_signals_json, null),
     gtmAnalysis: safeJsonParse<GtmAnalysis | null>(row.gtm_analysis_json, null),
     selectedContactName: String(row.selected_contact_name ?? ""),
@@ -201,7 +249,12 @@ function rowToEmail(row: Record<string, unknown>): OutreachEmail {
     wordCount: Number(row.word_count ?? 0),
     qualityFlags: safeJsonParse<string[]>(row.quality_flags_json, []),
     angleUsed: String(row.angle_used ?? ""),
+    hookCategory: String(row.hook_category || "Custom"),
+    learningsApplied: safeJsonParse<string[]>(row.learnings_applied_json, []),
     status: (row.status as EmailStatus) ?? "draft",
+    replyOutcome: (row.reply_outcome as ReplyOutcome) ?? "none",
+    replyNotes: String(row.reply_notes ?? ""),
+    rejectionReason: String(row.rejection_reason ?? ""),
     smtpMessageId: row.smtp_message_id ? String(row.smtp_message_id) : null,
     sentAt: row.sent_at ? String(row.sent_at) : null,
     followUp1SentAt: row.follow_up_1_sent_at ? String(row.follow_up_1_sent_at) : null,
@@ -610,6 +663,7 @@ export function saveStartupResearch(
   data: {
     founders: FounderInfo[];
     jobs: StartupJob[];
+    signalEvents: SignalEvent[];
     websiteSignals: WebsiteSignals | null;
     selectedContactName?: string;
     selectedContactTitle?: string;
@@ -627,6 +681,7 @@ export function saveStartupResearch(
     `UPDATE startups SET
       founders_json = ?,
       jobs_json = ?,
+      signal_events_json = ?,
       website_signals_json = ?,
       selected_contact_name = COALESCE(NULLIF(?, ''), selected_contact_name),
       selected_contact_title = COALESCE(NULLIF(?, ''), selected_contact_title),
@@ -638,6 +693,7 @@ export function saveStartupResearch(
   ).run(
     JSON.stringify(data.founders),
     JSON.stringify(data.jobs),
+    JSON.stringify(data.signalEvents ?? []),
     data.websiteSignals ? JSON.stringify(data.websiteSignals) : null,
     data.selectedContactName ?? "",
     data.selectedContactTitle ?? "",
@@ -728,6 +784,8 @@ export function createOutreachEmail(input: {
   wordCount: number;
   qualityFlags: string[];
   angleUsed: string;
+  hookCategory?: string;
+  learningsApplied?: string[];
   status?: EmailStatus;
 }): OutreachEmail {
   const db = getDb();
@@ -737,8 +795,8 @@ export function createOutreachEmail(input: {
         startup_id, recipient_name, recipient_title, recipient_email,
         subject, alt_subject, body, follow_up_1_body, follow_up_2_body,
         matched_proof_of_work, personalization_score, word_count,
-        quality_flags_json, angle_used, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        quality_flags_json, angle_used, hook_category, learnings_applied_json, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       input.startupId,
@@ -755,6 +813,8 @@ export function createOutreachEmail(input: {
       input.wordCount,
       JSON.stringify(input.qualityFlags),
       input.angleUsed,
+      input.hookCategory || "Custom",
+      JSON.stringify(input.learningsApplied ?? []),
       input.status ?? "draft"
     );
 
@@ -826,7 +886,12 @@ export function updateOutreachEmail(
     followUp2Body: string;
     wordCount: number;
     qualityFlags: string[];
+    angleUsed: string;
+    hookCategory: string;
     status: EmailStatus;
+    replyOutcome: ReplyOutcome;
+    replyNotes: string;
+    rejectionReason: string;
     smtpMessageId: string | null;
     sentAt: string | null;
     followUp1SentAt: string | null;
@@ -849,7 +914,12 @@ export function updateOutreachEmail(
     ["followUp1Body", "follow_up_1_body"],
     ["followUp2Body", "follow_up_2_body"],
     ["wordCount", "word_count"],
+    ["angleUsed", "angle_used"],
+    ["hookCategory", "hook_category"],
     ["status", "status"],
+    ["replyOutcome", "reply_outcome"],
+    ["replyNotes", "reply_notes"],
+    ["rejectionReason", "rejection_reason"],
     ["smtpMessageId", "smtp_message_id"],
     ["sentAt", "sent_at"],
     ["followUp1SentAt", "follow_up_1_sent_at"],
@@ -906,6 +976,127 @@ export function refreshFollowUpDueStatuses(): void {
   ).run(nowIso);
 }
 
+export function listOutreachLearnings(limit = 50): OutreachLearning[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT * FROM outreach_learnings ORDER BY id DESC LIMIT ?`
+    )
+    .all(limit);
+
+  return rows.map((r) => ({
+    id: Number(r.id),
+    kind: r.kind === "win_pattern" ? "win_pattern" : "rejection_lesson",
+    hookCategory: String(r.hook_category ?? ""),
+    patternSummary: String(r.pattern_summary ?? ""),
+    exampleSnippet: String(r.example_snippet ?? ""),
+    sourceEmailId: r.source_email_id == null ? null : Number(r.source_email_id),
+    startupName: String(r.startup_name ?? ""),
+    createdAt: String(r.created_at ?? ""),
+  }));
+}
+
+export function addOutreachLearning(input: {
+  kind: "win_pattern" | "rejection_lesson";
+  hookCategory?: string;
+  patternSummary: string;
+  exampleSnippet?: string;
+  sourceEmailId?: number | null;
+  startupName?: string;
+}): OutreachLearning {
+  const db = getDb();
+  // Avoid duplicating identical email learnings if re-saved
+  if (input.sourceEmailId) {
+    const existing = db
+      .prepare("SELECT id FROM outreach_learnings WHERE source_email_id = ? AND kind = ?")
+      .get(input.sourceEmailId, input.kind);
+    if (existing) {
+      db.prepare(
+        `UPDATE outreach_learnings
+         SET hook_category = ?, pattern_summary = ?, example_snippet = ?
+         WHERE id = ?`
+      ).run(
+        input.hookCategory ?? "",
+        input.patternSummary,
+        input.exampleSnippet ?? "",
+        Number(existing.id)
+      );
+      return listOutreachLearnings(50).find((l) => l.id === Number(existing.id))!;
+    }
+  }
+
+  const res = db
+    .prepare(
+      `INSERT INTO outreach_learnings (
+        kind, hook_category, pattern_summary, example_snippet, source_email_id, startup_name
+      ) VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      input.kind,
+      input.hookCategory ?? "",
+      input.patternSummary,
+      input.exampleSnippet ?? "",
+      input.sourceEmailId ?? null,
+      input.startupName ?? ""
+    );
+
+  return listOutreachLearnings(50).find((l) => l.id === Number(res.lastInsertRowid))!;
+}
+
+export function deleteOutreachLearning(id: number): boolean {
+  const db = getDb();
+  const res = db.prepare("DELETE FROM outreach_learnings WHERE id = ?").run(id);
+  return Number(res.changes) > 0;
+}
+
+export function getTopLearningsForPrompt(): {
+  wins: OutreachLearning[];
+  rejections: OutreachLearning[];
+} {
+  const all = listOutreachLearnings(40);
+  return {
+    wins: all.filter((l) => l.kind === "win_pattern").slice(0, 4),
+    rejections: all.filter((l) => l.kind === "rejection_lesson").slice(0, 5),
+  };
+}
+
+export function getHookPerformanceAnalytics(): HookPerformanceRow[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT
+        COALESCE(NULLIF(hook_category, ''), 'Custom') as hook_category,
+        COUNT(*) as drafted_count,
+        SUM(CASE WHEN status IN ('sent', 'follow_up_1_sent', 'follow_up_2_sent', 'replied') THEN 1 ELSE 0 END) as sent_count,
+        SUM(CASE WHEN reply_outcome != 'none' OR status = 'replied' THEN 1 ELSE 0 END) as total_replies,
+        SUM(CASE WHEN reply_outcome = 'positive' THEN 1 ELSE 0 END) as positive_replies,
+        SUM(CASE WHEN reply_outcome IN ('negative', 'not_now') THEN 1 ELSE 0 END) as negative_replies,
+        ROUND(AVG(personalization_score), 0) as avg_score
+       FROM outreach_emails
+       WHERE status != 'rejected'
+       GROUP BY COALESCE(NULLIF(hook_category, ''), 'Custom')
+       ORDER BY positive_replies DESC, total_replies DESC, sent_count DESC, drafted_count DESC`
+    )
+    .all();
+
+  return rows.map((r) => {
+    const sentCount = Number(r.sent_count ?? 0);
+    const totalReplies = Number(r.total_replies ?? 0);
+    const positiveReplies = Number(r.positive_replies ?? 0);
+    return {
+      hookCategory: String(r.hook_category ?? "Custom"),
+      draftedCount: Number(r.drafted_count ?? 0),
+      sentCount,
+      totalReplies,
+      positiveReplies,
+      negativeReplies: Number(r.negative_replies ?? 0),
+      replyRate: sentCount > 0 ? Math.round((totalReplies / sentCount) * 100) : 0,
+      positiveReplyRate: sentCount > 0 ? Math.round((positiveReplies / sentCount) * 100) : 0,
+      avgScore: Number(r.avg_score ?? 0),
+    };
+  });
+}
+
 export function getPipelineStats(): PipelineStats {
   const db = getDb();
   refreshFollowUpDueStatuses();
@@ -926,19 +1117,41 @@ export function getPipelineStats(): PipelineStats {
     )
     .get();
 
-  const approvedRow = db
-    .prepare("SELECT COUNT(*) as cnt FROM outreach_emails WHERE status = 'approved'")
+  const emailMetrics = db
+    .prepare(
+      `SELECT
+        SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) as approvedQueue,
+        SUM(CASE WHEN status IN ('sent', 'follow_up_1_sent', 'follow_up_2_sent', 'replied') THEN 1 ELSE 0 END) as sentEmails,
+        SUM(CASE WHEN reply_outcome != 'none' OR status = 'replied' THEN 1 ELSE 0 END) as totalReplies,
+        SUM(CASE WHEN reply_outcome = 'positive' THEN 1 ELSE 0 END) as positiveReplies,
+        SUM(CASE WHEN reply_outcome IN ('negative', 'not_now') THEN 1 ELSE 0 END) as negativeReplies
+       FROM outreach_emails`
+    )
     .get();
+
+  const learningsRow = db
+    .prepare("SELECT COUNT(*) as cnt FROM outreach_learnings")
+    .get();
+
+  const sentEmails = Number(emailMetrics?.sentEmails ?? 0);
+  const totalReplies = Number(emailMetrics?.totalReplies ?? 0);
+  const positiveReplies = Number(emailMetrics?.positiveReplies ?? 0);
 
   return {
     totalStartups: Number(row?.totalStartups ?? 0),
     usStartups: Number(row?.usStartups ?? 0),
     researched: Number(row?.researched ?? 0),
     draftsReady: Number(row?.draftsReady ?? 0),
-    approvedQueue: Number(approvedRow?.cnt ?? 0),
+    approvedQueue: Number(emailMetrics?.approvedQueue ?? 0),
     sentTotal: Number(row?.sentTotal ?? 0) + Number(row?.followUpDue ?? 0) + Number(row?.replied ?? 0) + Number(row?.interviews ?? 0),
     followUpDue: Number(row?.followUpDue ?? 0),
     replied: Number(row?.replied ?? 0),
+    totalReplies,
+    positiveReplies,
+    negativeReplies: Number(emailMetrics?.negativeReplies ?? 0),
+    totalReplyRate: sentEmails > 0 ? Math.round((totalReplies / sentEmails) * 100) : 0,
+    positiveReplyRate: sentEmails > 0 ? Math.round((positiveReplies / sentEmails) * 100) : 0,
+    learningsCount: Number(learningsRow?.cnt ?? 0),
     interviews: Number(row?.interviews ?? 0),
     sentToday: getSentTodayCount(),
     dailySendLimit: creds.dailySendLimit,

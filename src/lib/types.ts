@@ -15,7 +15,25 @@ export type EmailStatus =
   | "follow_up_1_sent"
   | "follow_up_2_sent"
   | "replied"
+  | "rejected"
   | "failed";
+
+export type ReplyOutcome =
+  | "none"
+  | "positive"
+  | "neutral_referral"
+  | "not_now"
+  | "negative"
+  | "bounced";
+
+export type HookCategory =
+  | "Outbound Lead Gen"
+  | "PLG Onboarding & Activation"
+  | "Content & Social Distribution"
+  | "Enterprise / Sales Enablement"
+  | "Competitive / Market Teardown"
+  | "Founder Ops & Launch"
+  | "Custom";
 
 export interface FounderInfo {
   name: string;
@@ -37,6 +55,16 @@ export interface StartupJob {
   url?: string;
 }
 
+export interface SignalEvent {
+  id: string;
+  category: "funding" | "launch" | "hiring" | "gtm_motion";
+  title: string;
+  detail: string;
+  date?: string;
+  sourceUrl?: string;
+  sourceLabel: string;
+}
+
 export interface WebsiteSignals {
   fetchedAt: string;
   finalUrl: string;
@@ -55,16 +83,26 @@ export interface WebsiteSignals {
   mxRecords: string[];
 }
 
+export interface DiagnosisEvidence {
+  claim: string;
+  sourceType: "yc_page" | "website" | "jobs" | "funding_launch" | "mx_dns";
+  sourceQuote: string;
+  sourceUrl?: string;
+}
+
 export interface GrowthHook {
   title: string;
+  category: HookCategory;
   hypothesis: string;
   weekOneDeliverable: string;
+  evidenceBasis: string;
 }
 
 export interface GtmAnalysis {
   gtmMotion: string;
   whyTheyNeedIntern: string;
   targetRecipientNote: string;
+  evidence: DiagnosisEvidence[];
   growthHooks: GrowthHook[];
 }
 
@@ -92,6 +130,7 @@ export interface Startup {
   pipelineStage: PipelineStage;
   founders: FounderInfo[];
   jobs: StartupJob[];
+  signalEvents: SignalEvent[];
   websiteSignals: WebsiteSignals | null;
   gtmAnalysis: GtmAnalysis | null;
   selectedContactName: string;
@@ -124,7 +163,12 @@ export interface OutreachEmail {
   wordCount: number;
   qualityFlags: string[];
   angleUsed: string;
+  hookCategory: HookCategory | string;
+  learningsApplied: string[];
   status: EmailStatus;
+  replyOutcome: ReplyOutcome;
+  replyNotes: string;
+  rejectionReason: string;
   smtpMessageId: string | null;
   sentAt: string | null;
   followUp1SentAt: string | null;
@@ -133,6 +177,29 @@ export interface OutreachEmail {
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface OutreachLearning {
+  id: number;
+  kind: "win_pattern" | "rejection_lesson";
+  hookCategory: string;
+  patternSummary: string;
+  exampleSnippet: string;
+  sourceEmailId: number | null;
+  startupName: string;
+  createdAt: string;
+}
+
+export interface HookPerformanceRow {
+  hookCategory: string;
+  draftedCount: number;
+  sentCount: number;
+  totalReplies: number;
+  positiveReplies: number;
+  negativeReplies: number;
+  replyRate: number;
+  positiveReplyRate: number;
+  avgScore: number;
 }
 
 export interface ProofOfWorkItem {
@@ -185,6 +252,12 @@ export interface PipelineStats {
   sentTotal: number;
   followUpDue: number;
   replied: number;
+  totalReplies: number;
+  positiveReplies: number;
+  negativeReplies: number;
+  totalReplyRate: number;
+  positiveReplyRate: number;
+  learningsCount: number;
   interviews: number;
   sentToday: number;
   dailySendLimit: number;

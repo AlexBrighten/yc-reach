@@ -2,6 +2,7 @@
 
 import {
   AlertCircle,
+  BarChart3,
   CheckCircle2,
   Compass,
   Kanban,
@@ -13,12 +14,13 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import type { PipelineStats, PublicAppSettings } from "@/lib/types";
 import { DiscoverView } from "./DiscoverView";
+import { InsightsView } from "./InsightsView";
 import { PipelineView } from "./PipelineView";
 import { PitchStudioView } from "./PitchStudioView";
 import { ProfileSettingsView } from "./ProfileSettingsView";
 import { ReviewQueueView } from "./ReviewQueueView";
 
-type TabId = "discover" | "studio" | "queue" | "pipeline" | "setup";
+type TabId = "discover" | "studio" | "queue" | "pipeline" | "insights" | "setup";
 
 export function AppShell() {
   const [activeTab, setActiveTab] = useState<TabId>("discover");
@@ -109,6 +111,12 @@ export function AppShell() {
       badge: stats?.followUpDue || undefined,
     },
     {
+      id: "insights",
+      label: "Insights & Learning",
+      icon: BarChart3,
+      badge: stats?.positiveReplies || stats?.learningsCount || undefined,
+    },
+    {
       id: "setup",
       label: "Profile & Setup",
       icon: Settings2,
@@ -141,6 +149,18 @@ export function AppShell() {
 
           {/* Right Status Pills */}
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setActiveTab("insights")}
+              className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-emerald-300 hover:bg-emerald-500/20"
+              title="Positive Replies vs Total Replies"
+            >
+              Pos Replies:{" "}
+              <span className="font-semibold text-emerald-200">
+                {stats?.positiveReplies ?? 0}/{stats?.totalReplies ?? 0}
+              </span>
+            </button>
+
             <div className="rounded-lg border border-white/10 bg-[#11141B] px-2.5 py-1.5 font-mono text-zinc-300">
               Quota:{" "}
               <span className="font-semibold text-zinc-100">
@@ -245,6 +265,11 @@ export function AppShell() {
             onOpenStudio={openStudio}
             onStatsUpdated={refreshHealth}
             notify={notify}
+          />
+        ) : activeTab === "insights" ? (
+          <InsightsView
+            notify={notify}
+            onStatsUpdated={refreshHealth}
           />
         ) : (
           <ProfileSettingsView

@@ -476,6 +476,9 @@ export function DiscoverView({
                   {s.founders.length > 0 ? (
                     <span className="truncate block text-emerald-300/90">
                       {s.founders.length} founder(s) •{" "}
+                      {s.signalEvents?.length
+                        ? `${s.signalEvents.length} signals • `
+                        : ""}
                       {s.selectedContactEmail || s.founders[0]?.name}
                     </span>
                   ) : (

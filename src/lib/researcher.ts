@@ -1,7 +1,13 @@
 import dns from "node:dns/promises";
 import * as cheerio from "cheerio";
 import { extractDomain } from "./db";
-import type { FounderInfo, Startup, StartupJob, WebsiteSignals } from "./types";
+import type {
+  FounderInfo,
+  SignalEvent,
+  Startup,
+  StartupJob,
+  WebsiteSignals,
+} from "./types";
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -17,14 +23,36 @@ const EMAIL_BLOCKLIST_PATTERNS = [
   /\.(png|jpg|jpeg|gif|svg|webp|css|js)$/i,
 ];
 
+const FUNDING_REGEX =
+  /\b(raised\s+\$[\d,.]+\s*[mkb]?|seed round|pre-seed|series\s+[a-d]\b|funding round|backed by\s+[A-Za-z0-9\s,&-]{3,50}|announc(?:ing|ed)\s+\$[\d,.]+|tender offer)\b/i;
+
+const LAUNCH_REGEX =
+  /\b(introducing|announcing|just launched|now available|we launched|v2\.0|release notes|changelog|public beta|generally available)\b/i;
+
 function cleanText(input: string): string {
   return input.replace(/\s+/g, " ").trim();
+}
+
+function extractSentencesMatching(text: string, regex: RegExp, max = 2): string[] {
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => cleanText(s))
+    .filter((s) => s.length >= 20 && s.length <= 240);
+
+  const hits: string[] = [];
+  for (const s of sentences) {
+    if (regex.test(s) && !hits.includes(s)) {
+      hits.push(s);
+      if (hits.length >= max) break;
+    }
+  }
+  return hits;
 }
 
 export function generateFounderEmailGuesses(
   fullName: string,
   domain: string,
-  scrapedEmails: string[] = []
+  knownEmails: Array<{ email: string; source: string }> = []
 ): FounderInfo["guessedEmails"] {
   if (!domain) return [];
 
@@ -42,7 +70,6 @@ export function generateFounderEmailGuesses(
     guesses.push({ email: normalized, pattern, confidence });
   };
 
-  // Surface matching scraped site emails first
   const parts = fullName
     .toLowerCase()
     .replace(/[^a-z\s-]/g, "")
@@ -53,10 +80,10 @@ export function generateFounderEmailGuesses(
   const first = parts[0] ?? "";
   const last = parts.length > 1 ? parts[parts.length - 1] : "";
 
-  for (const scraped of scrapedEmails) {
-    const lower = scraped.toLowerCase();
+  for (const item of knownEmails) {
+    const lower = item.email.toLowerCase();
     if (lower.endsWith(`@${domain}`) && first && lower.includes(first)) {
-      pushGuess(lower, "Found directly on website", "high");
+      pushGuess(lower, item.source, "high");
     }
   }
 
@@ -131,11 +158,15 @@ interface YcPageScrapeResult {
     twitterUrl?: string;
   }>;
   jobs: StartupJob[];
-  launchesSummary: string[];
+  signals: SignalEvent[];
+  launchEmails: string[];
+  launchExcerpt: string;
 }
 
 async function scrapeYcCompanyPage(ycUrlOrSlug: string): Promise<YcPageScrapeResult> {
-  if (!ycUrlOrSlug) return { founders: [], jobs: [], launchesSummary: [] };
+  if (!ycUrlOrSlug) {
+    return { founders: [], jobs: [], signals: [], launchEmails: [], launchExcerpt: "" };
+  }
   const targetUrl = ycUrlOrSlug.startsWith("http")
     ? ycUrlOrSlug
     : `https://www.ycombinator.com/companies/${ycUrlOrSlug}`;
@@ -148,12 +179,16 @@ async function scrapeYcCompanyPage(ycUrlOrSlug: string): Promise<YcPageScrapeRes
       },
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return { founders: [], jobs: [], launchesSummary: [] };
+    if (!res.ok) {
+      return { founders: [], jobs: [], signals: [], launchEmails: [], launchExcerpt: "" };
+    }
 
     const html = await res.text();
     const $ = cheerio.load(html);
     const dataPageAttr = $("[data-page]").attr("data-page");
-    if (!dataPageAttr) return { founders: [], jobs: [], launchesSummary: [] };
+    if (!dataPageAttr) {
+      return { founders: [], jobs: [], signals: [], launchEmails: [], launchExcerpt: "" };
+    }
 
     const parsed = JSON.parse(dataPageAttr) as {
       props?: {
@@ -169,13 +204,26 @@ async function scrapeYcCompanyPage(ycUrlOrSlug: string): Promise<YcPageScrapeRes
         jobPostings?: Array<{
           title?: string;
           role?: string;
+          prettyRole?: string;
           location?: string;
+          salaryRange?: string;
+          createdAt?: string;
           applyUrl?: string;
           url?: string;
         }>;
         launches?: Array<{
+          id?: number;
           title?: string;
           tagline?: string;
+          body?: string;
+          created_at?: string;
+          ycdc_launch_url?: string;
+          url?: string;
+        }>;
+        newsItems?: Array<{
+          title?: string;
+          url?: string;
+          date?: string;
         }>;
       };
     };
@@ -193,18 +241,82 @@ async function scrapeYcCompanyPage(ycUrlOrSlug: string): Promise<YcPageScrapeRes
 
     const jobs: StartupJob[] = (props.jobPostings ?? []).map((j) => ({
       title: j.title || "Open Role",
-      role: j.role || undefined,
+      role: j.prettyRole || j.role || undefined,
       location: j.location || undefined,
-      url: j.applyUrl || j.url || undefined,
+      url: j.applyUrl || (j.url ? `https://www.ycombinator.com${j.url}` : undefined),
     }));
 
-    const launchesSummary = (props.launches ?? [])
-      .map((l) => [l.title, l.tagline].filter(Boolean).join(" — "))
-      .filter(Boolean);
+    const signals: SignalEvent[] = [];
+    const launchEmails = new Set<string>();
+    let launchExcerpt = "";
 
-    return { founders, jobs, launchesSummary };
+    for (const l of (props.launches ?? []).slice(0, 3)) {
+      const cleanBody = cleanText((l.body || "").replace(/!\[[^\]]*\]\([^)]+\)/g, ""));
+      const emailHits = (l.body || "").match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+      if (emailHits) {
+        for (const em of emailHits) {
+          const lower = em.toLowerCase();
+          if (!EMAIL_BLOCKLIST_PATTERNS.some((re) => re.test(lower))) {
+            launchEmails.add(lower);
+          }
+        }
+      }
+      if (!launchExcerpt && cleanBody) {
+        launchExcerpt = cleanBody.slice(0, 900);
+      }
+      signals.push({
+        id: `yc-launch-${l.id ?? signals.length}`,
+        category: "launch",
+        title: l.title || "Launch YC Post",
+        detail: cleanBody.slice(0, 220) || l.tagline || "Launched on YC",
+        date: l.created_at ? l.created_at.slice(0, 10) : undefined,
+        sourceUrl: l.ycdc_launch_url || l.url || targetUrl,
+        sourceLabel: "Launch YC",
+      });
+    }
+
+    for (const n of (props.newsItems ?? []).slice(0, 5)) {
+      if (!n.title) continue;
+      const isFunding = FUNDING_REGEX.test(n.title);
+      signals.push({
+        id: `yc-news-${signals.length}`,
+        category: isFunding ? "funding" : "launch",
+        title: n.title,
+        detail: isFunding ? "Funding / valuation coverage listed on YC" : "Press / milestone listed on YC",
+        date: n.date || undefined,
+        sourceUrl: n.url || targetUrl,
+        sourceLabel: "YC News",
+      });
+    }
+
+    if (jobs.length > 0) {
+      const gtmJobs = jobs.filter((j) =>
+        /(growth|gtm|marketing|sales|business development|founder.?s associate|revenue|partnerships)/i.test(
+          `${j.title} ${j.role ?? ""}`
+        )
+      );
+      signals.push({
+        id: "yc-jobs-summary",
+        category: "hiring",
+        title:
+          gtmJobs.length > 0
+            ? `Hiring ${gtmJobs.length} GTM/Growth & ${jobs.length - gtmJobs.length} other role(s)`
+            : `Hiring ${jobs.length} non-GTM role(s) — 0 GTM/Growth hires posted`,
+        detail: jobs.map((j) => `${j.title}${j.location ? ` (${j.location})` : ""}`).join(" • "),
+        sourceUrl: targetUrl,
+        sourceLabel: "YC Jobs",
+      });
+    }
+
+    return {
+      founders,
+      jobs,
+      signals,
+      launchEmails: Array.from(launchEmails),
+      launchExcerpt,
+    };
   } catch {
-    return { founders: [], jobs: [], launchesSummary: [] };
+    return { founders: [], jobs: [], signals: [], launchEmails: [], launchExcerpt: "" };
   }
 }
 
@@ -254,26 +366,29 @@ function extractEmailsFromHtml($: cheerio.CheerioAPI, rawHtml: string): string[]
 async function scrapeStartupWebsite(
   website: string,
   domain: string,
-  launchesSummary: string[],
-  jobs: StartupJob[]
-): Promise<WebsiteSignals> {
+  ycJobs: StartupJob[],
+  launchExcerpt: string
+): Promise<{ websiteSignals: WebsiteSignals; webSignalEvents: SignalEvent[] }> {
   const mxPromise = checkDomainMx(domain);
 
   if (!website) {
     const mx = await mxPromise;
     return {
-      fetchedAt: new Date().toISOString(),
-      finalUrl: "",
-      pageTitle: "",
-      metaDescription: "",
-      heroHeadings: [],
-      pricingModel: "unknown",
-      pricingClues: [],
-      gtmSignals: [],
-      scrapedEmails: [],
-      socialLinks: [],
-      textSnippet: "",
-      ...mx,
+      websiteSignals: {
+        fetchedAt: new Date().toISOString(),
+        finalUrl: "",
+        pageTitle: "",
+        metaDescription: "",
+        heroHeadings: [],
+        pricingModel: "unknown",
+        pricingClues: [],
+        gtmSignals: [],
+        scrapedEmails: [],
+        socialLinks: [],
+        textSnippet: launchExcerpt,
+        ...mx,
+      },
+      webSignalEvents: [],
     };
   }
 
@@ -281,18 +396,21 @@ async function scrapeStartupWebsite(
   if (!home) {
     const mx = await mxPromise;
     return {
-      fetchedAt: new Date().toISOString(),
-      finalUrl: website,
-      pageTitle: "",
-      metaDescription: "",
-      heroHeadings: [],
-      pricingModel: "unknown",
-      pricingClues: [],
-      gtmSignals: ["Website unreachable or JS-protected"],
-      scrapedEmails: [],
-      socialLinks: [],
-      textSnippet: "",
-      ...mx,
+      websiteSignals: {
+        fetchedAt: new Date().toISOString(),
+        finalUrl: website,
+        pageTitle: "",
+        metaDescription: "",
+        heroHeadings: [],
+        pricingModel: "unknown",
+        pricingClues: [],
+        gtmSignals: ["Website unreachable or JS-protected"],
+        scrapedEmails: [],
+        socialLinks: [],
+        textSnippet: launchExcerpt,
+        ...mx,
+      },
+      webSignalEvents: [],
     };
   }
 
@@ -312,10 +430,10 @@ async function scrapeStartupWebsite(
     }
   });
 
-  // Discover pricing, careers, blog/changelog links on same origin
   let pricingHref = "";
   let careersHref = "";
   let blogHref = "";
+  const externalAtsLinks = new Set<string>();
   const socialLinks = new Set<string>();
   const baseOrigin = new URL(home.finalUrl).origin;
 
@@ -334,6 +452,12 @@ async function scrapeStartupWebsite(
       return;
     }
 
+    if (/(ashbyhq\.com|greenhouse\.io|lever\.co|workable\.com|workatastartup\.com)/i.test(href)) {
+      externalAtsLinks.add(href);
+      if (!careersHref) careersHref = href;
+      return;
+    }
+
     let resolved = "";
     try {
       resolved = new URL(href, baseOrigin).toString();
@@ -346,33 +470,96 @@ async function scrapeStartupWebsite(
       pricingHref = resolved;
     } else if (
       !careersHref &&
-      (resolved.includes("career") || resolved.includes("jobs") || label.includes("career"))
+      (resolved.includes("career") || resolved.includes("jobs") || label.includes("career") || label.includes("hiring"))
     ) {
       careersHref = resolved;
     } else if (
       !blogHref &&
-      (resolved.includes("changelog") || resolved.includes("blog") || label.includes("changelog"))
+      (resolved.includes("changelog") ||
+        resolved.includes("blog") ||
+        resolved.includes("news") ||
+        label.includes("changelog") ||
+        label.includes("blog"))
     ) {
       blogHref = resolved;
     }
   });
 
-  // Fetch up to 2 subpages in parallel
   const subPages = await Promise.all([
     pricingHref ? fetchHtmlSafely(pricingHref) : Promise.resolve(null),
     blogHref ? fetchHtmlSafely(blogHref) : Promise.resolve(null),
+    careersHref && careersHref.startsWith(baseOrigin)
+      ? fetchHtmlSafely(careersHref)
+      : Promise.resolve(null),
   ]);
 
   const scrapedEmails = new Set(extractEmailsFromHtml($, home.html));
-  let combinedText = cleanText($("main, body").first().text());
+  const homeBodyText = cleanText($("main, body").first().text());
+  let combinedText = homeBodyText;
+  let blogText = "";
+  let careersText = "";
 
-  for (const sub of subPages) {
-    if (!sub) continue;
+  subPages.forEach((sub, idx) => {
+    if (!sub) return;
     const sub$ = cheerio.load(sub.html);
     for (const em of extractEmailsFromHtml(sub$, sub.html)) {
       scrapedEmails.add(em);
     }
-    combinedText += " " + cleanText(sub$("main, body").first().text()).slice(0, 1200);
+    const snippet = cleanText(sub$("main, body").first().text()).slice(0, 1400);
+    combinedText += " " + snippet;
+    if (idx === 1) blogText = snippet;
+    if (idx === 2) careersText = snippet;
+  });
+
+  const webSignalEvents: SignalEvent[] = [];
+
+  // Funding detection across home + blog/news
+  const fundingHits = extractSentencesMatching(`${homeBodyText} ${blogText}`, FUNDING_REGEX, 2);
+  for (const hit of fundingHits) {
+    webSignalEvents.push({
+      id: `web-funding-${webSignalEvents.length}`,
+      category: "funding",
+      title: "Funding / Investor Mention Detected",
+      detail: hit,
+      sourceUrl: blogHref || home.finalUrl,
+      sourceLabel: blogHref ? "Website Blog/News" : "Website",
+    });
+  }
+
+  // Launch / changelog detection
+  const launchHits = extractSentencesMatching(`${heroHeadings.join(". ")}. ${blogText}`, LAUNCH_REGEX, 2);
+  for (const hit of launchHits) {
+    webSignalEvents.push({
+      id: `web-launch-${webSignalEvents.length}`,
+      category: "launch",
+      title: blogHref ? "Product Launch / Changelog Signal" : "Product Launch Mention",
+      detail: hit,
+      sourceUrl: blogHref || home.finalUrl,
+      sourceLabel: blogHref ? "Blog/Changelog" : "Website",
+    });
+  }
+
+  // Hiring detection on website
+  if (careersHref || externalAtsLinks.size > 0 || /we['’]re hiring|join our team/i.test(homeBodyText)) {
+    const hasGtmMention = /\b(growth|gtm|go-to-market|marketing|sales|account executive|sdr|bdr|partnerships|intern)\b/i.test(
+      careersText || ""
+    );
+    webSignalEvents.push({
+      id: "web-hiring",
+      category: "hiring",
+      title: careersHref
+        ? hasGtmMention
+          ? "Careers Page Mentions GTM / Growth / Sales"
+          : "Active Careers Page Found"
+        : "Hiring Callout on Homepage",
+      detail:
+        careersText.slice(0, 200) ||
+        (externalAtsLinks.size > 0
+          ? `Job board linked: ${Array.from(externalAtsLinks)[0]}`
+          : "Homepage mentions hiring / joining the team."),
+      sourceUrl: careersHref || home.finalUrl,
+      sourceLabel: "Careers",
+    });
   }
 
   const lowerAll = `${pageTitle} ${metaDescription} ${combinedText}`.toLowerCase();
@@ -410,43 +597,63 @@ async function scrapeStartupWebsite(
   if (/soc\s*2|hipaa|gdpr|enterprise/i.test(lowerAll)) {
     gtmSignals.push("Targets mid-market / enterprise compliance buyers");
   }
-  if (launchesSummary.length > 0) {
-    gtmSignals.push(`Launch YC posts: ${launchesSummary[0].slice(0, 90)}`);
-  }
 
-  const hasGtmRole = jobs.some((j) =>
+  const hasGtmRole = ycJobs.some((j) =>
     /(growth|gtm|marketing|sales|business development|founder.?s associate|revenue|partnerships)/i.test(
       `${j.title} ${j.role ?? ""}`
     )
   );
-  if (jobs.length > 0 && !hasGtmRole) {
-    gtmSignals.push(`Hiring ${jobs.length} role(s) on YC, 0 dedicated GTM/Growth hires posted`);
+  if (ycJobs.length > 0 && !hasGtmRole) {
+    gtmSignals.push(`Hiring ${ycJobs.length} role(s) on YC, 0 dedicated GTM/Growth hires posted`);
   } else if (hasGtmRole) {
     gtmSignals.push("Explicitly hiring GTM/Growth/Sales roles on YC");
   }
 
+  if (pricingModel !== "unknown") {
+    webSignalEvents.push({
+      id: "web-gtm-motion",
+      category: "gtm_motion",
+      title:
+        pricingModel === "plg_self_serve"
+          ? "PLG / Self-Serve Funnel Detected"
+          : pricingModel === "book_demo_sales"
+            ? "Sales-Led Demo Funnel Detected"
+            : "Hybrid PLG + Sales Funnel Detected",
+      detail: pricingClues.join(" • ") || "Detected from homepage CTA and pricing copy",
+      sourceUrl: pricingHref || home.finalUrl,
+      sourceLabel: pricingHref ? "Pricing Page" : "Homepage",
+    });
+  }
+
   const mx = await mxPromise;
+  const fullSnippet = launchExcerpt
+    ? `${combinedText.slice(0, 2600)}\n\nLAUNCH YC EXCERPT:\n${launchExcerpt}`
+    : combinedText.slice(0, 3200);
 
   return {
-    fetchedAt: new Date().toISOString(),
-    finalUrl: home.finalUrl,
-    pageTitle,
-    metaDescription,
-    heroHeadings,
-    pricingModel,
-    pricingClues,
-    gtmSignals,
-    scrapedEmails: Array.from(scrapedEmails),
-    careersUrl: careersHref || undefined,
-    socialLinks: Array.from(socialLinks).slice(0, 6),
-    textSnippet: combinedText.slice(0, 3200),
-    ...mx,
+    websiteSignals: {
+      fetchedAt: new Date().toISOString(),
+      finalUrl: home.finalUrl,
+      pageTitle,
+      metaDescription,
+      heroHeadings,
+      pricingModel,
+      pricingClues,
+      gtmSignals,
+      scrapedEmails: Array.from(scrapedEmails),
+      careersUrl: careersHref || undefined,
+      socialLinks: Array.from(socialLinks).slice(0, 6),
+      textSnippet: fullSnippet,
+      ...mx,
+    },
+    webSignalEvents,
   };
 }
 
 export async function researchStartup(startup: Startup): Promise<{
   founders: FounderInfo[];
   jobs: StartupJob[];
+  signalEvents: SignalEvent[];
   websiteSignals: WebsiteSignals;
   selectedContactName: string;
   selectedContactTitle: string;
@@ -454,21 +661,35 @@ export async function researchStartup(startup: Startup): Promise<{
 }> {
   const domain = startup.domain || extractDomain(startup.website);
 
-  // Run YC page scrape first (gives us launches & jobs) and website scrape in parallel when non-YC
-  const ycPromise =
+  const ycData =
     startup.source === "yc" && (startup.ycUrl || startup.slug)
-      ? scrapeYcCompanyPage(startup.ycUrl || startup.slug)
-      : Promise.resolve({ founders: [], jobs: [], launchesSummary: [] });
+      ? await scrapeYcCompanyPage(startup.ycUrl || startup.slug)
+      : { founders: [], jobs: [], signals: [], launchEmails: [], launchExcerpt: "" };
 
-  const ycData = await ycPromise;
-  const websiteSignals = await scrapeStartupWebsite(
+  const { websiteSignals, webSignalEvents } = await scrapeStartupWebsite(
     startup.website,
     domain,
-    ycData.launchesSummary,
-    ycData.jobs
+    ycData.jobs,
+    ycData.launchExcerpt
   );
 
-  // Merge existing manually-added founders if YC scrape returned none
+  // Merge scraped emails from both website and Launch YC posts
+  const combinedKnownEmails = [
+    ...ycData.launchEmails.map((email) => ({
+      email,
+      source: "Published in Launch YC post",
+    })),
+    ...websiteSignals.scrapedEmails.map((email) => ({
+      email,
+      source: "Found directly on website",
+    })),
+  ];
+
+  const mergedScraped = Array.from(
+    new Set([...ycData.launchEmails, ...websiteSignals.scrapedEmails])
+  );
+  websiteSignals.scrapedEmails = mergedScraped;
+
   const rawFounders =
     ycData.founders.length > 0
       ? ycData.founders
@@ -482,10 +703,9 @@ export async function researchStartup(startup: Startup): Promise<{
 
   const founders: FounderInfo[] = rawFounders.map((f) => ({
     ...f,
-    guessedEmails: generateFounderEmailGuesses(f.name, domain, websiteSignals.scrapedEmails),
+    guessedEmails: generateFounderEmailGuesses(f.name, domain, combinedKnownEmails),
   }));
 
-  // Pick best default recipient: prefer CEO / GTM / Growth / COO founder, else first founder, else generic domain alias
   const preferredFounder =
     founders.find((f) => /(ceo|growth|gtm|coo|sales|marketing)/i.test(f.title)) || founders[0];
 
@@ -496,12 +716,15 @@ export async function researchStartup(startup: Startup): Promise<{
   const selectedContactEmail =
     startup.selectedContactEmail ||
     preferredFounder?.guessedEmails[0]?.email ||
-    websiteSignals.scrapedEmails[0] ||
+    mergedScraped[0] ||
     (domain ? `founders@${domain}` : "");
+
+  const signalEvents = [...ycData.signals, ...webSignalEvents];
 
   return {
     founders,
     jobs: ycData.jobs,
+    signalEvents,
     websiteSignals,
     selectedContactName,
     selectedContactTitle,

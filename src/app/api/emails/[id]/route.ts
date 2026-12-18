@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import { evaluateEmailQuality } from "@/lib/ai";
 import {
+  addOutreachLearning,
   deleteOutreachEmail,
   getEmailById,
   getStartupById,
   updateOutreachEmail,
   updateStartupFields,
 } from "@/lib/db";
-import type { EmailStatus } from "@/lib/types";
+import type { EmailStatus, ReplyOutcome } from "@/lib/types";
 
 export async function PATCH(
   request: Request,
@@ -32,7 +33,13 @@ export async function PATCH(
     body?: string;
     followUp1Body?: string;
     followUp2Body?: string;
+    angleUsed?: string;
+    hookCategory?: string;
     status?: EmailStatus;
+    replyOutcome?: ReplyOutcome;
+    replyNotes?: string;
+    rejectionReason?: string;
+    moveToInterview?: boolean;
   };
 
   const nextSubject = body.subject ?? existing.subject;
@@ -47,17 +54,76 @@ export async function PATCH(
     recipientName: nextRecipient,
   });
 
+  const nextStatus: EmailStatus =
+    body.replyOutcome && body.replyOutcome !== "none"
+      ? "replied"
+      : body.status ?? existing.status;
+
   const updated = updateOutreachEmail(emailId, {
-    ...body,
+    recipientName: body.recipientName,
+    recipientTitle: body.recipientTitle,
+    recipientEmail: body.recipientEmail,
+    subject: body.subject,
+    altSubject: body.altSubject,
+    body: body.body,
+    followUp1Body: body.followUp1Body,
+    followUp2Body: body.followUp2Body,
+    angleUsed: body.angleUsed,
+    hookCategory: body.hookCategory,
+    status: nextStatus,
+    replyOutcome: body.replyOutcome,
+    replyNotes: body.replyNotes,
+    rejectionReason: body.rejectionReason,
     wordCount: quality.wordCount,
     qualityFlags: quality.qualityFlags,
-    repliedAt: body.status === "replied" ? new Date().toISOString() : undefined,
+    repliedAt:
+      nextStatus === "replied" && !existing.repliedAt
+        ? new Date().toISOString()
+        : undefined,
   });
 
-  if (body.status === "replied") {
+  const effectiveOutcome = body.replyOutcome ?? existing.replyOutcome;
+
+  if (nextStatus === "replied") {
     updateStartupFields(existing.startupId, {
-      pipelineStage: "replied",
+      pipelineStage: body.moveToInterview ? "interview" : "replied",
       nextFollowUpAt: null,
+    });
+  }
+
+  // Record positive reply or rejection lessons automatically in Outreach Memory
+  if (effectiveOutcome === "positive") {
+    const notes = (body.replyNotes ?? existing.replyNotes).trim();
+    addOutreachLearning({
+      kind: "win_pattern",
+      hookCategory: body.hookCategory ?? existing.hookCategory,
+      patternSummary:
+        notes ||
+        `Positive reply using "${existing.angleUsed || existing.hookCategory}" hook (${existing.wordCount} words).`,
+      exampleSnippet: `Subject: ${nextSubject}\n${nextBody.slice(0, 260)}`,
+      sourceEmailId: existing.id,
+      startupName: startup?.name ?? existing.startupName ?? "",
+    });
+  } else if (
+    effectiveOutcome === "negative" ||
+    effectiveOutcome === "not_now" ||
+    nextStatus === "rejected"
+  ) {
+    const reason = (
+      body.rejectionReason ??
+      body.replyNotes ??
+      existing.rejectionReason ??
+      existing.replyNotes
+    ).trim();
+    addOutreachLearning({
+      kind: "rejection_lesson",
+      hookCategory: body.hookCategory ?? existing.hookCategory,
+      patternSummary:
+        reason ||
+        `Avoid pitch style used for ${startup?.name ?? "startup"} (${effectiveOutcome !== "none" ? effectiveOutcome : "rejected draft"}).`,
+      exampleSnippet: `Subject: ${nextSubject}\n${nextBody.slice(0, 220)}`,
+      sourceEmailId: existing.id,
+      startupName: startup?.name ?? existing.startupName ?? "",
     });
   }
 

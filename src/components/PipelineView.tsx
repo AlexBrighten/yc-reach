@@ -115,17 +115,28 @@ export function PipelineView({
   return (
     <div className="space-y-4">
       {/* Funnel Cards */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
         {[
-          { label: "Researched", value: stats?.researched ?? 0, stage: "researched" },
-          { label: "Draft Ready", value: stats?.draftsReady ?? 0, stage: "draft_ready" },
-          { label: "Sent", value: stats?.sentTotal ?? 0, stage: "sent" },
-          { label: "Follow-up Due", value: stats?.followUpDue ?? 0, stage: "follow_up_due" },
-          { label: "Replied", value: stats?.replied ?? 0, stage: "replied" },
-          { label: "Interviews", value: stats?.interviews ?? 0, stage: "interview" },
+          { label: "Researched", value: stats?.researched ?? 0, sub: "", stage: "researched" },
+          { label: "Draft Ready", value: stats?.draftsReady ?? 0, sub: "", stage: "draft_ready" },
+          { label: "Sent", value: stats?.sentTotal ?? 0, sub: "", stage: "sent" },
+          { label: "Follow-up Due", value: stats?.followUpDue ?? 0, sub: "", stage: "follow_up_due" },
+          {
+            label: "Total Replies",
+            value: stats?.totalReplies ?? stats?.replied ?? 0,
+            sub: `${stats?.totalReplyRate ?? 0}% rate`,
+            stage: "replied",
+          },
+          {
+            label: "Positive Replies",
+            value: stats?.positiveReplies ?? 0,
+            sub: `${stats?.positiveReplyRate ?? 0}% pos`,
+            stage: "replied",
+          },
+          { label: "Interviews", value: stats?.interviews ?? 0, sub: "", stage: "interview" },
         ].map((card) => (
           <button
-            key={card.stage}
+            key={card.label}
             type="button"
             onClick={() => setStageFilter(card.stage)}
             className={`rounded-xl border p-3.5 text-left transition ${
@@ -138,6 +149,11 @@ export function PipelineView({
             <p className="mt-1 font-mono text-2xl font-bold text-zinc-100">
               {card.value}
             </p>
+            {card.sub ? (
+              <p className="mt-0.5 font-mono text-[10px] text-emerald-300">
+                {card.sub}
+              </p>
+            ) : null}
           </button>
         ))}
       </div>

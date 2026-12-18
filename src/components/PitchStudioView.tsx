@@ -3,25 +3,33 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  Brain,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
+  FileSearch,
   Globe,
   Loader2,
   Mail,
+  Radar,
   RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
+  ThumbsDown,
   UserCheck,
   Wand2,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { OutreachEmail, Startup } from "@/lib/types";
 import {
   buildGmailComposeUrl,
   EmailStatusBadge,
+  EVIDENCE_SOURCE_LABELS,
+  ReplyOutcomeBadge,
+  SignalBadge,
   StageBadge,
 } from "./ui-helpers";
 
@@ -53,6 +61,9 @@ export function PitchStudioView({
   const [refinePrompt, setRefinePrompt] = useState("");
   const [activeTab, setActiveTab] = useState<"initial" | "f1" | "f2" | "gtm">("initial");
   const [copied, setCopied] = useState(false);
+
+  const [showRejectModal, setShowRejectModal] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
 
   // Editable recipient & draft fields
   const [recipientName, setRecipientName] = useState("");
@@ -119,7 +130,10 @@ export function PitchStudioView({
         setRecipientEmail(data.startup.selectedContactEmail || "");
       }
       onStatsUpdated();
-      notify("Scraped YC founders, website GTM signals, and MX records.", "success");
+      notify(
+        `Found ${data.startup.founders?.length ?? 0} founder(s) & ${data.startup.signalEvents?.length ?? 0} signal(s).`,
+        "success"
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : "Research failed", "error");
     } finally {
@@ -158,11 +172,10 @@ export function PitchStudioView({
     }
   }
 
-  async function handleGenerate(angleOverride?: string) {
+  async function handleGenerate(angleOverride?: string, categoryOverride?: string) {
     if (!startup) return;
     setGenerating(true);
     try {
-      // Persist any edited target recipient before generation
       await fetch(`/api/startups/${startup.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -179,6 +192,7 @@ export function PitchStudioView({
         body: JSON.stringify({
           startupId: startup.id,
           customAngle: angleOverride ?? customAngle,
+          hookCategory: categoryOverride,
         }),
       });
       const data = await res.json();
@@ -188,7 +202,7 @@ export function PitchStudioView({
       syncFormFromEmail(data.email, data.startup);
       setActiveTab("initial");
       onStatsUpdated();
-      notify(`Generated tailored cold email + 2 follow-ups for ${startup.name}.`, "success");
+      notify(`Generated evidence-backed cold email + 2 follow-ups for ${startup.name}.`, "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : "AI generation failed", "error");
     } finally {
@@ -265,6 +279,37 @@ export function PitchStudioView({
     }
   }
 
+  async function handleRejectAndLearn(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeEmail) return;
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/emails/${activeEmail.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "rejected",
+          rejectionReason:
+            rejectReason.trim() || "Weak fit or generic angle — avoid this pattern.",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Reject failed");
+      setEmails((prev) =>
+        prev.map((item) => (item.id === data.email.id ? data.email : item))
+      );
+      syncFormFromEmail(data.email, startup);
+      setShowRejectModal(false);
+      setRejectReason("");
+      onStatsUpdated();
+      notify("Rejected draft and saved lesson to Outreach Memory.", "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to reject draft", "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSendNow(step: "initial" | "follow_up_1" | "follow_up_2") {
     if (!activeEmail) return;
     setSending(true);
@@ -315,7 +360,7 @@ export function PitchStudioView({
           Select a startup from Discover or Pipeline
         </h3>
         <p className="mt-1 max-w-md text-xs text-zinc-400">
-          Click &ldquo;Pitch Studio&rdquo; on any US or YC startup to scrape its founders, analyze its GTM motion, and craft a founder-grade cold email with Gemini.
+          Click &ldquo;Pitch Studio&rdquo; on any US or YC startup to scrape funding/launch/hiring signals, inspect evidence-backed GTM diagnoses, and craft a founder-grade cold email.
         </p>
         <button
           type="button"
@@ -430,7 +475,7 @@ export function PitchStudioView({
 
       {/* Main Split Workspace */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* LEFT: Startup Intelligence & Founder Emails */}
+        {/* LEFT: Startup Intelligence, Signals & Founder Emails */}
         <div className="space-y-4 lg:col-span-5">
           {/* Target Recipient Card */}
           <div className="rounded-xl border border-white/10 bg-[#11141B] p-4">
@@ -485,6 +530,54 @@ export function PitchStudioView({
                 className="w-full rounded-lg border border-white/10 bg-[#090B10] px-2.5 py-1.5 font-mono text-xs text-orange-200 placeholder:text-zinc-500"
               />
             </div>
+          </div>
+
+          {/* Funding, Launch & Hiring Signals */}
+          <div className="rounded-xl border border-white/10 bg-[#11141B] p-4">
+            <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              <Radar className="h-3.5 w-3.5 text-emerald-400" />
+              Detected Signals ({startup.signalEvents.length})
+            </h3>
+            {startup.signalEvents.length === 0 ? (
+              <p className="mt-2 text-xs text-zinc-400">
+                Run Deep Research to scan YC Launches, YC News/funding rounds, Careers pages, and pricing motion.
+              </p>
+            ) : (
+              <div className="mt-3 space-y-2.5">
+                {startup.signalEvents.map((sig) => (
+                  <div
+                    key={sig.id}
+                    className="rounded-lg border border-white/10 bg-[#090B10] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <SignalBadge category={sig.category} />
+                        <span className="text-[10px] text-zinc-500">
+                          {sig.sourceLabel}
+                          {sig.date ? ` • ${sig.date}` : ""}
+                        </span>
+                      </div>
+                      {sig.sourceUrl ? (
+                        <a
+                          href={sig.sourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[10px] text-orange-400 hover:underline"
+                        >
+                          Source ↗
+                        </a>
+                      ) : null}
+                    </div>
+                    <p className="mt-1.5 text-xs font-semibold text-zinc-100">
+                      {sig.title}
+                    </p>
+                    <p className="mt-1 line-clamp-3 text-[11px] leading-relaxed text-zinc-400">
+                      {sig.detail}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Scraped Founders & Ranked Email Guesses */}
@@ -578,52 +671,9 @@ export function PitchStudioView({
               </div>
             )}
           </div>
-
-          {/* Website & GTM Intelligence */}
-          <div className="rounded-xl border border-white/10 bg-[#11141B] p-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Website & GTM Signals
-            </h3>
-            {startup.websiteSignals ? (
-              <div className="mt-2.5 space-y-2.5 text-xs">
-                <div className="flex flex-wrap gap-1.5">
-                  {startup.websiteSignals.gtmSignals.map((sig) => (
-                    <span
-                      key={sig}
-                      className="rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-200"
-                    >
-                      {sig}
-                    </span>
-                  ))}
-                </div>
-                {startup.websiteSignals.heroHeadings.length > 0 ? (
-                  <div className="rounded-lg bg-[#090B10] p-2.5 text-[11px] text-zinc-300">
-                    <span className="font-semibold text-zinc-400">Hero Copy: </span>
-                    {startup.websiteSignals.heroHeadings.slice(0, 2).join(" — ")}
-                  </div>
-                ) : null}
-                {startup.jobs.length > 0 ? (
-                  <div className="text-[11px] text-zinc-400">
-                    <span className="font-semibold text-zinc-300">
-                      Open YC Jobs ({startup.jobs.length}):{" "}
-                    </span>
-                    {startup.jobs.map((j) => j.title).join(", ")}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-zinc-400">
-                    0 public YC job listings — great candidate for a direct cold GTM intern pitch.
-                  </p>
-                )}
-              </div>
-            ) : (
-              <p className="mt-2 text-xs text-zinc-400">
-                No site signals scraped yet. Click &ldquo;Run Deep Research&rdquo; or generate an email (auto-researches automatically).
-              </p>
-            )}
-          </div>
         </div>
 
-        {/* RIGHT: Gemini GTM Hooks + Email Sequence Composer */}
+        {/* RIGHT: Gemini GTM Hooks, Evidence & Email Sequence Composer */}
         <div className="space-y-4 lg:col-span-7">
           {/* Angle Input + Growth Hooks */}
           <div className="rounded-xl border border-white/10 bg-[#11141B] p-4">
@@ -658,7 +708,7 @@ export function PitchStudioView({
                       {startup.gtmAnalysis.gtmMotion}
                     </strong>
                   </span>
-                  <span>Click any growth hook to pivot your pitch</span>
+                  <span>Click any hook to regenerate around it</span>
                 </div>
                 <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
                   {startup.gtmAnalysis.growthHooks.map((hook) => (
@@ -669,16 +719,24 @@ export function PitchStudioView({
                       onClick={() => {
                         const angle = `${hook.title}: ${hook.weekOneDeliverable}`;
                         setCustomAngle(angle);
-                        void handleGenerate(angle);
+                        void handleGenerate(angle, hook.category);
                       }}
                       className="rounded-lg border border-white/10 bg-[#090B10] p-2.5 text-left transition hover:border-orange-500/45 hover:bg-white/[0.03]"
                     >
-                      <p className="text-[11px] font-semibold text-orange-300">
+                      <span className="inline-block rounded bg-orange-500/15 px-1.5 py-0.5 text-[9px] font-medium text-orange-300">
+                        {hook.category || "Growth Hook"}
+                      </span>
+                      <p className="mt-1 text-[11px] font-semibold text-zinc-100">
                         {hook.title}
                       </p>
                       <p className="mt-1 line-clamp-2 text-[10px] text-zinc-400">
                         {hook.weekOneDeliverable}
                       </p>
+                      {hook.evidenceBasis ? (
+                        <p className="mt-1.5 line-clamp-2 border-t border-white/5 pt-1 text-[9px] text-sky-300/90">
+                          Basis: {hook.evidenceBasis}
+                        </p>
+                      ) : null}
                     </button>
                   ))}
                 </div>
@@ -695,7 +753,7 @@ export function PitchStudioView({
                   No draft generated yet for {startup.name}
                 </p>
                 <p className="mt-1 max-w-md text-xs text-zinc-400">
-                  Hit &ldquo;Generate AI Cold Email&rdquo; and Gemini will scrape their YC page & website, match your strongest proof-of-work project, and write a founder-ready pitch + 2 threaded follow-ups.
+                  Hit &ldquo;Generate AI Cold Email&rdquo; and Gemini will inspect signals, cite verbatim evidence for its GTM diagnosis, apply your past Outreach Memory lessons, and write a pitch + 2 follow-ups.
                 </p>
               </div>
             ) : (
@@ -704,6 +762,12 @@ export function PitchStudioView({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <EmailStatusBadge status={activeEmail.status} />
+                    <ReplyOutcomeBadge outcome={activeEmail.replyOutcome} />
+                    {activeEmail.hookCategory ? (
+                      <span className="rounded-full border border-orange-500/30 bg-orange-500/10 px-2 py-0.5 text-[10px] font-medium text-orange-300">
+                        {activeEmail.hookCategory}
+                      </span>
+                    ) : null}
                     <span
                       className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${
                         activeEmail.personalizationScore >= 80
@@ -751,6 +815,16 @@ export function PitchStudioView({
                   </div>
                 ) : null}
 
+                {activeEmail.learningsApplied.length > 0 ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200">
+                    <Brain className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                    <div>
+                      <strong className="text-sky-300">Outreach Memory Applied:</strong>{" "}
+                      {activeEmail.learningsApplied.join(" • ")}
+                    </div>
+                  </div>
+                ) : null}
+
                 {/* Tabs */}
                 <div className="flex flex-wrap gap-1 border-b border-white/10 pb-2">
                   {(
@@ -758,7 +832,10 @@ export function PitchStudioView({
                       ["initial", "Initial Email"],
                       ["f1", "Follow-up #1 (Day 3)"],
                       ["f2", "Follow-up #2 (Day 7)"],
-                      ["gtm", "GTM Diagnosis"],
+                      [
+                        "gtm",
+                        `Diagnosis & Evidence (${startup.gtmAnalysis?.evidence?.length ?? 0})`,
+                      ],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -848,7 +925,7 @@ export function PitchStudioView({
                     />
                   </div>
                 ) : (
-                  <div className="space-y-2.5 text-xs">
+                  <div className="space-y-3 text-xs">
                     <div className="rounded-lg bg-[#090B10] p-3">
                       <p className="font-semibold text-orange-300">
                         Why they need a GTM/Growth Intern now
@@ -862,6 +939,50 @@ export function PitchStudioView({
                       <p className="mt-1 text-zinc-300">
                         {startup.gtmAnalysis?.targetRecipientNote || "Email the CEO or Growth co-founder directly."}
                       </p>
+                    </div>
+
+                    {/* Evidence Citations */}
+                    <div className="rounded-lg border border-white/10 bg-[#090B10] p-3">
+                      <div className="mb-2 flex items-center gap-1.5 font-semibold text-emerald-300">
+                        <FileSearch className="h-3.5 w-3.5" />
+                        Evidence Backing This GTM Diagnosis
+                      </div>
+                      {startup.gtmAnalysis?.evidence?.length ? (
+                        <div className="space-y-2.5">
+                          {startup.gtmAnalysis.evidence.map((ev, idx) => (
+                            <div
+                              key={`${ev.claim}-${idx}`}
+                              className="rounded-lg border border-white/10 bg-[#11141B] p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                  {EVIDENCE_SOURCE_LABELS[ev.sourceType] ?? ev.sourceType}
+                                </span>
+                                {ev.sourceUrl ? (
+                                  <a
+                                    href={ev.sourceUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-[10px] text-orange-400 hover:underline"
+                                  >
+                                    Verify Source ↗
+                                  </a>
+                                ) : null}
+                              </div>
+                              <p className="mt-1.5 font-medium text-zinc-100">
+                                {ev.claim}
+                              </p>
+                              <p className="mt-1 border-l-2 border-orange-500/50 pl-2 font-mono text-[10px] text-zinc-400">
+                                &ldquo;{ev.sourceQuote}&rdquo;
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-zinc-400">
+                          Regenerate pitch to populate structured evidence citations.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -941,6 +1062,17 @@ export function PitchStudioView({
                       <ExternalLink className="h-3.5 w-3.5" />
                       Open in Gmail
                     </a>
+
+                    {activeEmail.status === "draft" || activeEmail.status === "approved" ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowRejectModal(true)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <ThumbsDown className="h-3.5 w-3.5" />
+                        Reject & Learn
+                      </button>
+                    ) : null}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -995,6 +1127,73 @@ export function PitchStudioView({
           </div>
         </div>
       </div>
+
+      {/* Reject & Learn Modal */}
+      {showRejectModal ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={handleRejectAndLearn}
+            className="w-full max-w-md space-y-3 rounded-2xl border border-white/15 bg-[#11141B] p-5 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Reject Draft & Teach AI
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowRejectModal(false)}
+                className="text-zinc-400 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-400">
+              What made this draft weak? Gemini will avoid this mistake in future pitches.
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                "Too generic — didn't connect to their real product",
+                "Wrong growth hook for their team size/stage",
+                "Sounded too salesy or AI-written",
+                "Weak proof-of-work match",
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setRejectReason(preset)}
+                  className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:border-rose-500/40"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <textarea
+              required
+              rows={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="Explain why this draft failed..."
+              className="w-full rounded-lg border border-white/10 bg-[#090B10] p-2.5 text-xs text-zinc-100"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowRejectModal(false)}
+                className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                Reject & Save Lesson
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </div>
   );
 }

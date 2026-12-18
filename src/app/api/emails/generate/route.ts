@@ -17,6 +17,7 @@ export async function POST(request: Request) {
       startupId: number;
       emailId?: number;
       customAngle?: string;
+      hookCategory?: string;
       instruction?: string;
       autoApprove?: boolean;
     };
@@ -54,6 +55,8 @@ export async function POST(request: Request) {
         body: refined.body,
         followUp1Body: refined.followUp1Body,
         followUp2Body: refined.followUp2Body,
+        angleUsed: refined.angleUsed,
+        hookCategory: refined.hookCategory,
         wordCount: refined.wordCount,
         qualityFlags: refined.qualityFlags,
       });
@@ -93,6 +96,8 @@ export async function POST(request: Request) {
       wordCount: generated.wordCount,
       qualityFlags: generated.qualityFlags,
       angleUsed: generated.angleUsed,
+      hookCategory: body.hookCategory || generated.hookCategory,
+      learningsApplied: generated.learningsApplied,
       status: body.autoApprove ? "approved" : "draft",
     });
 
